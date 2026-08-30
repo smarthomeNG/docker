@@ -1,19 +1,22 @@
 ### dockerfile for smarthomNG flavor "full"
 
 ### select python base image ####################################################
-FROM python:3.8-slim As python-base
+FROM python:3.14-slim AS python-base
+
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
 
 ### Build Stage 1 - clone smarthome NG from Git #################################
-FROM python-base As stage1
+FROM python-base AS stage1
 
 # install git
 RUN set -eux; apt-get update; apt-get install -y --no-install-recommends \
-    ca-certificates git; \
+    ca-certificates git gcc python3-dev; \
   rm -rf /var/lib/apt/lists/*
 
 # prepare clone
-ARG SHNG_VER_CORE="v1.9.1" \
-    SHNG_VER_PLGN="v1.9.1" \
+ARG SHNG_VER_CORE="v1.12.2" \
+    SHNG_VER_PLGN="v1.12.2" \
     PLGN_DEL="gpio"
 
 # clone smarthomeNG from Git
@@ -35,48 +38,56 @@ RUN set -eux; \
     for i in $PLGN_DEL; do rm -rf plugins/$i; done; \
   fi
 
-### Build Stage 11 - determine requirements for smarthomNG #######################
-FROM stage1 As stage2
+### Build Stage 2 - determine requirements for SmartHomeNG ######################
+FROM stage1 AS stage2
 
-ARG PLGN_CONFLICT="appletv hue2"
+ARG PLGN_CONFLICT=""
+
+RUN adduser --disabled-password --gecos "" smarthome && \
+    chown -R smarthome:smarthome /usr/local/smarthome
+
+USER smarthome
+ENV PATH="/home/smarthome/.local/bin:${PATH}"
 
 WORKDIR /usr/local/smarthome
+
 RUN set -eux; \
-# remove some plugins to remove there requirements
   if [ "$PLGN_CONFLICT" ]; then \
     for i in $PLGN_CONFLICT; do rm -rf plugins/$i; done; \
   fi; \
-# necessary to run smarthome.py
-  python -m pip install --no-cache-dir ruamel.yaml; \
-# create requirement files
-  python3 bin/smarthome.py --stop
+  python3 bin/smarthome.py \
+    --pip3_command /usr/local/bin/pip3 \
+    --stop
 
-### Build Stage 3 - build requirements for smarthomNG ###########################
-FROM python-base As stage3
+### Build Stage 3 - build requirements for SmartHomeNG ###########################
+FROM python-base AS stage3
 
 COPY --from=stage2 /usr/local/smarthome/requirements/all.txt /requirements.txt
+
+# Workaround for rrdtool
+RUN set -eux; \
+    echo "=== Vor dem Patch ==="; \
+    grep -i rrd /requirements.txt || true; \
+    sed -i 's/^rrdtool.*/rrdtool-bindings/' /requirements.txt; \
+    echo "=== Nach dem Patch ==="; \
+    grep -i rrd /requirements.txt || true
 
 # install/update/build requirements
 RUN set -eux; \
   apt-get update; apt-get install -y --no-install-recommends \
-    #pyjq
     automake \
-    #pyjq, openzwave
     build-essential \
-    #bluepy
     libglib2.0-dev \
-    #rrd
     librrd-dev \
-    #pyjq
     libtool \
-    #openzwave
+    libxml2-dev \
+    libxslt1-dev \
+    zlib1g-dev \
     libudev-dev \
-    openzwave; \
+    pkg-config \
+    python3-dev; \
   rm -rf /var/lib/apt/lists/*; \
-# fix python requirements
-  echo "holidays<0.13" >>/requirements.txt; \
-  #sed -e 's/^\(holidays.*\)/\1,<=0.12;python_version==3.8/g' lib/requirements.txt; \
-# install python requirements
+  # install python requirements
   python -m pip install --no-cache-dir -r requirements.txt
 
 ### Final Stage ##################################################################
@@ -102,18 +113,23 @@ RUN set -eux; \
   PATH_CONF="/mnt/conf"; \
   PATH_DATA="/mnt/data"; \
   PATH_HTML="/mnt/html"; \
-  DIRS_CONF="etc items logics scenes functions"; \
+  DIRS_CONF="etc items logics scenes functions structs"; \
   DIRS_DATA="backup restore cache db log"; \
   chmod go+rws $PATH_SHNG/requirements; \
 # prepare conf
   mkdir -p $PATH_CONF; \
   for i in $DIRS_CONF; do \
+    if [ ! -d $PATH_SHNG/$i ]; then \
+      mkdir -p $PATH_SHNG/$i; \
+      chmod go+rw $PATH_SHNG/$i; \
+    fi; \
     cp -vlr $PATH_SHNG/$i $PATH_CONF; \
     touch $PATH_CONF/$i/.not_mounted; \
   done; \
   chmod go+rw $PATH_CONF/etc; \
 # prepare data
   mkdir -p $PATH_SHNG/var/run; \
+  chmod go+rw $PATH_SHNG/var; \
   chmod go+rw $PATH_SHNG/var/run; \
   for i in $DIRS_DATA; do \
     mkdir -p $PATH_DATA/$i; \
@@ -125,11 +141,8 @@ RUN set -eux; \
   ln -vs $PATH_DATA/log $PATH_SHNG/log; \
 # prepare smartvisu
   mkdir -p $PATH_HTML /var/www; \
-  ln -vsf $PATH_HTML /var/www/html; \
-# prepare legacy
-  chmod go+rw $PATH_SHNG/etc; \
-  touch $PATH_SHNG/etc/.not_mounted
-
+  ln -vsf $PATH_HTML /var/www/html;
+  
 # expose ports for cli, websocket, admin interface
 EXPOSE 2323 2424 8383
 
